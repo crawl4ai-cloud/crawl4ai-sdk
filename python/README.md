@@ -40,7 +40,7 @@ Get a key at https://crawl4ai.com. Pass it as `Crawl4AI(api_key="sk_live_...")` 
 | `tools.get(tool_id)` | One tool's inputs, output, cost and examples (free, no key needed) |
 | `tools.estimate(tool_id, inputs)` | What a run would cost (free) |
 | `tools.run(tool_id, inputs)` | Runs any tool, the same way for all |
-| `tools.batch(tool_id, inputs)` | Runs a tool on many inputs as one background job |
+| `tools.batch(tool_id, inputs)` | Runs a tool on many inputs as one background job (optional `idempotency_key`) |
 
 Every method has a doc comment with an example: `help(Crawl4AI.scrape)`.
 

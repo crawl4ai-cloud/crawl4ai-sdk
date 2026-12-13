@@ -3,7 +3,9 @@ package crawl4ai
 import (
 	"encoding/json"
 	"reflect"
+	"strings"
 	"testing"
+	"time"
 )
 
 func TestToolsFindSendsTheFiltersAndReadsThePage(t *testing.T) {
@@ -74,7 +76,7 @@ func TestToolsRunAndBatchAreNotSentAgainAfterA500AndToolFailingIsNotRetried(t *t
 	s := fake(t, answerJSON(500, map[string]any{"error": "internal"}))
 	_, err := s.client.Tools.Run(ctx, "scrape", map[string]any{"url": "https://example.com"}, nil)
 	isKind(t, err, ErrServer)
-	_, err = s.client.Tools.Batch(ctx, "scrape", []map[string]any{{"url": "https://example.com"}})
+	_, err = s.client.Tools.Batch(ctx, "scrape", []map[string]any{{"url": "https://example.com"}}, nil)
 	isKind(t, err, ErrServer)
 	if n := len(s.got()); n != 2 {
 		t.Fatalf("sent %d times, want 2", n)
@@ -88,18 +90,114 @@ func TestToolsRunAndBatchAreNotSentAgainAfterA500AndToolFailingIsNotRetried(t *t
 
 func TestToolsBatchPostsTheToolAndInputsAndReturnsTheJob(t *testing.T) {
 	s := fake(t, answerJSON(202, map[string]any{"tool": "scrape", "data": map[string]any{"job_id": "j_1", "status": "pending"}}))
-	run, err := s.client.Tools.Batch(ctx, "scrape", []map[string]any{{"url": "https://example.com"}})
+	run, err := s.client.Tools.Batch(ctx, "scrape", []map[string]any{{"url": "https://example.com"}}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	got := s.got()[0]
 	want := map[string]any{"tool": "scrape", "inputs": []any{map[string]any{"url": "https://example.com"}}}
-	if got.path != "/tools/batch" || !reflect.DeepEqual(got.body, want) {
-		t.Fatalf("sent %s %v", got.path, got.body)
+	if got.path != "/tools/batch" || !reflect.DeepEqual(got.body, want) || got.header.Get("Idempotency-Key") != "" {
+		t.Fatalf("sent %s %v header=%q", got.path, got.body, got.header.Get("Idempotency-Key"))
 	}
 	var job ScrapeJob
 	if err := json.Unmarshal(run.Data, &job); err != nil || job.JobID != "j_1" {
 		t.Fatalf("job %+v, %v", job, err)
+	}
+}
+
+func TestToolsBatchSendsIdempotencyKeyAndKeepsItOn429And503Retry(t *testing.T) {
+	job := map[string]any{"tool": "scrape", "request_id": "req_1", "data": map[string]any{"job_id": "j_1", "status": "pending", "duplicate": true}}
+	maxKey := strings.Repeat("a", 128)
+	s := fake(t,
+		answerJSON(429, map[string]any{"error": "rate_limited"}, "Retry-After", "2"),
+		answerJSON(503, map[string]any{"error": "busy"}, "Retry-After", "1"),
+		answerJSON(202, job),
+		answerJSON(202, job),
+		answerJSON(202, job),
+	)
+	run, err := s.client.Tools.Batch(ctx, "scrape", []map[string]any{{"url": "https://example.com"}}, &BatchToolOptions{IdempotencyKey: "batch-key-1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := s.got()
+	if len(got) != 3 || got[0].header.Get("Idempotency-Key") != "batch-key-1" || got[1].header.Get("Idempotency-Key") != "batch-key-1" || got[2].header.Get("Idempotency-Key") != "batch-key-1" {
+		t.Fatalf("sent %+v", got)
+	}
+	if !reflect.DeepEqual(s.waits, []time.Duration{2 * time.Second, time.Second}) || !strings.Contains(string(run.Data), `"duplicate":true`) {
+		t.Fatalf("waits=%v data=%s", s.waits, run.Data)
+	}
+	if _, err := s.client.Tools.Batch(ctx, "scrape", []map[string]any{{"url": "https://example.com"}}, &BatchToolOptions{IdempotencyKey: maxKey}); err != nil {
+		t.Fatal(err)
+	}
+	if s.got()[3].header.Get("Idempotency-Key") != maxKey {
+		t.Fatalf("128-char key header=%q", s.got()[3].header.Get("Idempotency-Key"))
+	}
+	if _, err := s.client.Tools.Batch(ctx, "scrape", []map[string]any{{"url": "https://example.com"}}, &BatchToolOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if s.got()[4].header.Get("Idempotency-Key") != "" {
+		t.Fatalf("empty option sent header: %q", s.got()[4].header.Get("Idempotency-Key"))
+	}
+}
+
+func TestToolsBatchWithIdempotencyKeyNeverRetries500Or504OrToolFailingOrNetworkError(t *testing.T) {
+	for _, resp := range []struct {
+		status int
+		body   map[string]any
+	}{
+		{500, map[string]any{"error": "internal"}},
+		{504, map[string]any{"error": "timeout"}},
+		{503, map[string]any{"error": "tool_failing"}},
+	} {
+		s := fake(t, answerJSON(resp.status, resp.body))
+		_, err := s.client.Tools.Batch(ctx, "amazon-product", []map[string]any{{"product": "B0"}}, &BatchToolOptions{IdempotencyKey: "batch-key-2"})
+		isKind(t, err, ErrServer)
+		if len(s.got()) != 1 || len(s.waits) != 0 {
+			t.Fatalf("status=%d sent=%d waits=%v", resp.status, len(s.got()), s.waits)
+		}
+	}
+	s := fake(t, hangUp)
+	_, err := s.client.Tools.Batch(ctx, "scrape", []map[string]any{{"url": "https://example.com"}}, &BatchToolOptions{IdempotencyKey: "batch-key-3"})
+	isKind(t, err, ErrConnection)
+	if len(s.got()) != 1 {
+		t.Fatalf("sent %d times, want 1", len(s.got()))
+	}
+}
+
+func TestToolsBatchRefusesInvalidIdempotencyKeyBeforeSending(t *testing.T) {
+	s := fake(t, answerJSON(202, map[string]any{}))
+	cases := []struct {
+		key      string
+		expected string
+	}{
+		{strings.Repeat("a", 129), "128"},
+		{"   ", "not allowed"},
+		{"batch-key 1", "not allowed"},
+		{" lead", "not allowed"},
+		{"trail ", "not allowed"},
+		{"a/b", "not allowed"},
+		{"a\\b", "not allowed"},
+		{"a?b", "not allowed"},
+		{"a#b", "not allowed"},
+		{"a%20b", "not allowed"},
+		{"bad\r\nX-Inject: 1", "not allowed"},
+		{"\r\n", "not allowed"},
+		{"bad\nkey", "not allowed"},
+		{"bad\tkey", "not allowed"},
+		{"clée", "not allowed"},
+	}
+	for _, tc := range cases {
+		_, err := s.client.Tools.Batch(ctx, "scrape", []map[string]any{{"url": "https://example.com"}}, &BatchToolOptions{IdempotencyKey: tc.key})
+		e := isKind(t, err, ErrBadRequest)
+		if !strings.Contains(e.Message, tc.expected) {
+			t.Fatalf("key=%q message=%q want substring %q", tc.key, e.Message, tc.expected)
+		}
+		if strings.Contains(e.Message, "Inject") {
+			t.Fatalf("error echoed key: %q", e.Message)
+		}
+	}
+	if len(s.got()) != 0 {
+		t.Fatalf("a request was sent: %d", len(s.got()))
 	}
 }
 
@@ -121,7 +219,7 @@ func TestWithoutAKeyOnlyFindAndGetAreSent(t *testing.T) {
 	isKind(t, err, ErrAuthentication)
 	_, err = c.Tools.Estimate(ctx, "scrape", map[string]any{})
 	isKind(t, err, ErrAuthentication)
-	_, err = c.Tools.Batch(ctx, "scrape", nil)
+	_, err = c.Tools.Batch(ctx, "scrape", nil, nil)
 	isKind(t, err, ErrAuthentication)
 	got := s.got()
 	if len(got) != 2 || got[0].header.Get("Authorization") != "" || got[1].header.Get("Authorization") != "" {

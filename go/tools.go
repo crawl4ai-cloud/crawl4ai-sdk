@@ -128,12 +128,41 @@ func (t *Tools) Run(ctx context.Context, toolID string, inputs map[string]any, o
 	return do[ToolRun](ctx, t.c, call{method: "POST", path: path, body: inputs, header: header, once: true})
 }
 
+const maxIdempotencyKeyLen = 128
+
+// BatchToolOptions are the options of Tools.Batch. IdempotencyKey (1 to 128 printable ASCII
+// characters, with no space and none of / \ ? # %) is sent in the Idempotency-Key header:
+// retrying a `scrape` batch with the same key returns the first job instead of starting a second
+// one. Other tools do not deduplicate yet.
+type BatchToolOptions struct {
+	IdempotencyKey string
+}
+
+// validateIdempotencyKey checks that a non-empty Idempotency-Key is 1 to 128 printable ASCII
+// characters, with no space and none of / \ ? # %.
+func validateIdempotencyKey(key string) error {
+	if len(key) > maxIdempotencyKeyLen {
+		return &Error{Kind: ErrBadRequest, Message: "The idempotency key must be at most 128 characters."}
+	}
+	for _, r := range key {
+		if r < 0x21 || r > 0x7e || r == '/' || r == '\\' || r == '?' || r == '#' || r == '%' {
+			return &Error{Kind: ErrBadRequest, Message: "The idempotency key has a character that is not allowed."}
+		}
+	}
+	return nil
+}
+
 // Batch runs a tool on many inputs as one background job and returns at once (POST /tools/batch).
 // The job is in Data: unmarshal it into a ScrapeJob, wait for it with WaitScrapeJob, then read it
 // with GetScrapeJobResults. A tool with no batch is an ErrBadRequest error. Never sent twice after a
-// 500 or a lost connection, so a job is never started twice.
+// 500 or a lost connection, so a job is never started twice. opts may be nil.
 //
-//	run, err := client.Tools.Batch(ctx, "scrape", []map[string]any{{"url": "https://example.com"}, {"url": "https://example.org"}})
+//	run, err := client.Tools.Batch(
+//		ctx,
+//		"scrape",
+//		[]map[string]any{{"url": "https://example.com"}, {"url": "https://example.org"}},
+//		&crawl4ai.BatchToolOptions{IdempotencyKey: "batch-1"},
+//	)
 //	if err != nil {
 //		return err
 //	}
@@ -142,7 +171,14 @@ func (t *Tools) Run(ctx context.Context, toolID string, inputs map[string]any, o
 //		return err
 //	}
 //	_, err = client.WaitScrapeJob(ctx, job.JobID, nil)
-func (t *Tools) Batch(ctx context.Context, toolID string, inputs []map[string]any) (*ToolRun, error) {
+func (t *Tools) Batch(ctx context.Context, toolID string, inputs []map[string]any, opts *BatchToolOptions) (*ToolRun, error) {
+	var header http.Header
+	if opts != nil && opts.IdempotencyKey != "" {
+		if err := validateIdempotencyKey(opts.IdempotencyKey); err != nil {
+			return nil, err
+		}
+		header = http.Header{"Idempotency-Key": {opts.IdempotencyKey}}
+	}
 	body := map[string]any{"tool": toolID, "inputs": inputs}
-	return do[ToolRun](ctx, t.c, call{method: "POST", path: "/tools/batch", body: body, once: true})
+	return do[ToolRun](ctx, t.c, call{method: "POST", path: "/tools/batch", body: body, header: header, once: true})
 }

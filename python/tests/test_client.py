@@ -450,3 +450,121 @@ def test_without_a_key_find_does_not_send_the_http_clients_own_credentials():
     Crawl4AI(http_client=httpx.Client(headers={"Authorization": "Bearer other"}, transport=transport)).tools.find()
     Crawl4AI(http_client=httpx.Client(auth=("user", "pass"), transport=transport)).tools.find()
     assert seen == [None, None]
+
+
+def test_tools_batch_sends_idempotency_key_and_preserves_it_on_429_and_503_retry(no_sleep):
+    job = {"tool": "scrape", "request_id": "req_1", "data": {"job_id": "j_1", "status": "pending", "duplicate": True}}
+    max_key = "a" * 128
+    client, requests = fake(
+        httpx.Response(429, json={"error": "rate_limited"}, headers={"retry-after": "2"}),
+        httpx.Response(503, json={"error": "busy"}, headers={"retry-after": "1"}),
+        httpx.Response(202, json=job),
+        httpx.Response(202, json=job),
+        httpx.Response(202, json=job),
+    )
+    run = client.tools.batch("scrape", [{"url": "https://example.com"}], idempotency_key="batch-key-1")
+    assert [r.headers.get("idempotency-key") for r in requests[:3]] == ["batch-key-1"] * 3
+    assert run.data["job_id"] == "j_1" and run.data["duplicate"] is True and no_sleep == [2.0, 1.0]
+
+    client.tools.batch("scrape", [{"url": "https://example.com"}], idempotency_key=max_key)
+    assert requests[3].headers.get("idempotency-key") == max_key
+
+    client.tools.batch("scrape", [{"url": "https://example.com"}])
+    assert "idempotency-key" not in requests[4].headers
+
+
+def test_tools_batch_with_idempotency_key_never_retries_500_504_tool_failing_or_network_error(no_sleep):
+    job = {"tool": "amazon-product", "request_id": "req_1", "data": {"job_id": "j_1"}}
+    for response in (
+        httpx.Response(500),
+        httpx.Response(504, json={"error": "timeout"}),
+        httpx.Response(503, json={"error": "tool_failing"}),
+    ):
+        client, requests = fake(response, httpx.Response(202, json=job))
+        with pytest.raises(ServerError):
+            client.tools.batch("amazon-product", [{"product": "B0"}], idempotency_key="batch-key-2")
+        assert len(requests) == 1
+    assert no_sleep == []
+
+    dropped = []
+
+    def drop(request):
+        dropped.append(request)
+        raise httpx.ConnectError("connection reset")
+
+    client = Crawl4AI("sk_test", http_client=httpx.Client(transport=httpx.MockTransport(drop)))
+    with pytest.raises(client_module.APIConnectionError):
+        client.tools.batch("scrape", [{"url": "https://example.com"}], idempotency_key="batch-key-3")
+    assert len(dropped) == 1
+
+
+@pytest.mark.parametrize(
+    ("bad_key", "expected_part"),
+    [
+        ("", "empty"),
+        ("a" * 129, "128"),
+        ("   ", "not allowed"),
+        ("batch-key 1", "not allowed"),
+        (" lead", "not allowed"),
+        ("trail ", "not allowed"),
+        ("a/b", "not allowed"),
+        ("a\\b", "not allowed"),
+        ("a?b", "not allowed"),
+        ("a#b", "not allowed"),
+        ("a%20b", "not allowed"),
+        ("bad\r\nX-Inject: 1", "not allowed"),
+        ("\r\n", "not allowed"),
+        ("bad\nkey", "not allowed"),
+        ("bad\tkey", "not allowed"),
+        ("clée", "not allowed"),
+    ],
+)
+def test_tools_batch_refuses_invalid_idempotency_key_before_sending(bad_key, expected_part):
+    client, requests = fake()
+    with pytest.raises(ValueError) as caught:
+        client.tools.batch("scrape", [{"url": "https://example.com"}], idempotency_key=bad_key)
+    assert expected_part in str(caught.value)
+    assert "Inject" not in str(caught.value)
+    assert requests == []
+
+
+def test_tools_batch_refuses_non_string_idempotency_key():
+    client, requests = fake()
+    with pytest.raises(TypeError, match="string"):
+        client.tools.batch("scrape", [{"url": "https://example.com"}], idempotency_key=123)  # type: ignore[arg-type]
+    assert requests == []
+
+
+def test_async_tools_batch_sends_retries_and_validates_idempotency_key(monkeypatch):
+    waited = []
+
+    async def fake_sleep(seconds):
+        waited.append(seconds)
+
+    monkeypatch.setattr(asyncio, "sleep", fake_sleep)
+
+    async def go():
+        seen = []
+        answers = [
+            httpx.Response(429, json={"error": "rate_limited"}, headers={"retry-after": "1"}),
+            httpx.Response(202, json={"tool": "scrape", "data": {"job_id": "j_1", "duplicate": True}}),
+            httpx.Response(500),
+        ]
+
+        def handler(request):
+            seen.append(request)
+            return answers.pop(0)
+
+        async with AsyncCrawl4AI("sk_test", http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler))) as client:
+            run = await client.tools.batch("scrape", [{"url": "https://example.com"}], idempotency_key="async-key-1")
+            assert run.data["duplicate"] is True
+            with pytest.raises(ServerError):
+                await client.tools.batch("amazon-product", [{"product": "B0"}], idempotency_key="async-key-2")
+            for bad in ("async-key 1", "a/b", "a" * 129, "bad\nkey"):
+                with pytest.raises(ValueError):
+                    await client.tools.batch("scrape", [{"url": "https://example.com"}], idempotency_key=bad)
+        return seen
+
+    seen = asyncio.run(go())
+    assert [r.headers["idempotency-key"] for r in seen] == ["async-key-1", "async-key-1", "async-key-2"]
+    assert waited == [1.0]

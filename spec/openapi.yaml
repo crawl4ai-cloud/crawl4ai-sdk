@@ -598,14 +598,21 @@ paths:
         Not every tool has a batch: one without answers 422. A site tool's job takes one input.
         A job may already have started when a 500 or a lost connection hides the answer, so clients
         do not send it again. `scrape` jobs honour `Idempotency-Key`: the same key returns the same
-        job, with `duplicate: true`.
+        job, with `duplicate: true`. Other tools do not deduplicate yet.
       externalDocs:
         url: https://crawl4ai.com/docs/tools/
       parameters:
         - name: Idempotency-Key
           in: header
-          description: Any string; a `scrape` batch sent again with the same key returns the same job.
-          schema: { type: string }
+          description: |
+            1 to 128 printable ASCII characters, with no space and none of `/ \ ? # %` (a UUID works).
+            A `scrape` batch sent again with the same key returns the same job (`duplicate: true`).
+            Other tools do not deduplicate yet. Any other key answers 400 `bad_idempotency_key`.
+          schema:
+            type: string
+            minLength: 1
+            maxLength: 128
+            pattern: '^[!"$&''()*+,\-.0-9:;<=>@A-Z\[\]^_`a-z{|}~]{1,128}$'
       requestBody:
         required: true
         content:
@@ -626,6 +633,7 @@ paths:
           content:
             application/json:
               schema: { $ref: "#/components/schemas/ToolRun" }
+        "400": { $ref: "#/components/responses/BadRequest" }
         "401": { $ref: "#/components/responses/Unauthorized" }
         "402": { $ref: "#/components/responses/PaymentRequired" }
         "404": { $ref: "#/components/responses/ToolNotFound" }

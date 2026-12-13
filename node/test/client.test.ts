@@ -509,8 +509,99 @@ test("tools.batch posts the tool and inputs and is not sent again after a 500", 
   const run = await client.tools.batch("scrape", [{ url: "https://example.com" }]);
   assert.equal(sent[0]!.url.pathname, "/tools/batch");
   assert.deepEqual(sent[0]!.json, { tool: "scrape", inputs: [{ url: "https://example.com" }] });
+  assert.equal(sent[0]!.headers["Idempotency-Key"], undefined);
   assert.equal((run.data as { job_id: string }).job_id, "j_1");
   ({ client, sent } = fake(new Response(null, { status: 500 }), json(job, 202)));
   await assert.rejects(client.tools.batch("scrape", [{ url: "https://example.com" }]), ServerError);
   assert.equal(sent.length, 1);
+});
+
+test("tools.batch sends Idempotency-Key and keeps it on 429 and 503 retries", async () => {
+  const job = { tool: "scrape", request_id: "req_1", data: { job_id: "j_1", status: "pending", duplicate: true } };
+  const maxKey = "a".repeat(128);
+  const { client, sent } = fake(
+    json({ error: "rate_limited" }, 429, { "retry-after": "2" }),
+    json({ error: "busy" }, 503, { "retry-after": "1" }),
+    json(job, 202),
+    json(job, 202),
+  );
+  const run = await client.tools.batch("scrape", [{ url: "https://example.com" }], { idempotencyKey: "batch-key-1" });
+  assert.equal(sent.length, 3);
+  assert.deepEqual(
+    sent.map((s) => s.headers["Idempotency-Key"]),
+    ["batch-key-1", "batch-key-1", "batch-key-1"],
+  );
+  assert.equal((run.data as { duplicate: boolean }).duplicate, true);
+  assert.deepEqual(waits, [2000, 1000]);
+
+  await client.tools.batch("scrape", [{ url: "https://example.com" }], { idempotencyKey: maxKey });
+  assert.equal(sent[3]!.headers["Idempotency-Key"], maxKey);
+});
+
+test("tools.batch with idempotencyKey never retries 500, 504, tool_failing or network failure", async () => {
+  const job = { tool: "amazon-product", request_id: "req_1", data: { job_id: "j_1" } };
+  for (const response of [
+    new Response(null, { status: 500 }),
+    json({ error: "timeout" }, 504),
+    json({ error: "tool_failing" }, 503),
+  ]) {
+    const { client, sent } = fake(response, json(job, 202));
+    await assert.rejects(
+      client.tools.batch("amazon-product", [{ product: "B0" }], { idempotencyKey: "batch-key-2" }),
+      ServerError,
+    );
+    assert.equal(sent.length, 1);
+  }
+  assert.deepEqual(waits, []);
+
+  let calls = 0;
+  const failing = new Crawl4AI({
+    apiKey: "sk_test",
+    fetch: async () => {
+      calls++;
+      throw new TypeError("fetch failed");
+    },
+  });
+  await assert.rejects(
+    failing.tools.batch("scrape", [{ url: "https://example.com" }], { idempotencyKey: "batch-key-3" }),
+    APIConnectionError,
+  );
+  assert.equal(calls, 1);
+});
+
+for (const [badKey, expected] of [
+  ["", "empty"],
+  ["a".repeat(129), "128"],
+  ["   ", "not allowed"],
+  ["batch-key 1", "not allowed"],
+  [" lead", "not allowed"],
+  ["trail ", "not allowed"],
+  ["a/b", "not allowed"],
+  ["a\\b", "not allowed"],
+  ["a?b", "not allowed"],
+  ["a#b", "not allowed"],
+  ["a%20b", "not allowed"],
+  ["bad\r\nX-Inject: 1", "not allowed"],
+  ["\r\n", "not allowed"],
+  ["bad\nkey", "not allowed"],
+  ["bad\tkey", "not allowed"],
+  ["clée", "not allowed"],
+] as const) {
+  test(`tools.batch refuses an invalid idempotencyKey before any call: ${JSON.stringify(badKey)}`, async () => {
+    const { client, sent } = fake();
+    await assert.rejects(
+      client.tools.batch("scrape", [{ url: "https://example.com" }], { idempotencyKey: badKey }),
+      (e: Error) => e instanceof TypeError && e.message.includes(expected) && !e.message.includes("Inject"),
+    );
+    assert.equal(sent.length, 0);
+  });
+}
+
+test("tools.batch refuses a non-string idempotencyKey before any call", async () => {
+  const { client, sent } = fake();
+  await assert.rejects(
+    client.tools.batch("scrape", [{ url: "https://example.com" }], { idempotencyKey: null as unknown as string }),
+    (e: Error) => e instanceof TypeError && e.message.includes("string"),
+  );
+  assert.equal(sent.length, 0);
 });

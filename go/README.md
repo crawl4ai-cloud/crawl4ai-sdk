@@ -45,7 +45,7 @@ Every method takes a `context.Context` first, and its options as a pointer you m
 | `Tools.Get(ctx, toolID)` | One tool's inputs, output, cost and examples (free, no key needed) |
 | `Tools.Estimate(ctx, toolID, inputs)` | What a run would cost (free) |
 | `Tools.Run(ctx, toolID, inputs, opts)` | Runs any tool, the same way for all |
-| `Tools.Batch(ctx, toolID, inputs)` | Runs a tool on many inputs as one background job |
+| `Tools.Batch(ctx, toolID, inputs, opts)` | Runs a tool on many inputs as one background job (`BatchToolOptions{IdempotencyKey}`) |
 
 Every method has a doc comment with an example (`go doc crawl4ai.Client.Scrape`).
 

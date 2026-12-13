@@ -816,23 +816,43 @@ class Tools:
             self._client._open("POST", _http.tool_path(tool_id), json=inputs, headers=headers, safe=False)
         )
 
-    def batch(self, tool_id: str, inputs: list[dict[str, Any]]) -> ToolRun:
+    def batch(
+        self,
+        tool_id: str,
+        inputs: list[dict[str, Any]],
+        *,
+        idempotency_key: str | None = None,
+    ) -> ToolRun:
         """Runs a tool on many inputs as one background job and returns at once (`POST /tools/batch`).
         The job is in `data`: wait for it with `wait_scrape_job(run.data["job_id"])`, then read it
         with `get_scrape_job_results`. A tool with no batch raises BadRequestError. Never sent
         twice after a 500 or a lost connection, so a job is never started twice.
 
+        Params:
+            `inputs`: one dict of the tool's inputs per run.
+            `idempotency_key`: optional key sent in `Idempotency-Key` (1 to 128 printable ASCII
+                characters, with no space and none of `/ \\ ? # %`); retrying a `scrape` batch with
+                the same key returns the first job instead of starting a second one. Other tools do
+                not deduplicate yet.
+
         Example:
             from crawl4ai_cloud import Crawl4AI
 
             client = Crawl4AI()
-            run = client.tools.batch("scrape", [{"url": "https://example.com"}, {"url": "https://example.org"}])
+            run = client.tools.batch(
+                "scrape",
+                [{"url": "https://example.com"}, {"url": "https://example.org"}],
+                idempotency_key="batch-1",
+            )
             client.wait_scrape_job(run.data["job_id"])
             for item in client.get_scrape_job_results(run.data["job_id"]):
                 print(item.url, item.ok)
         """
         fields = {"tool": tool_id, "inputs": inputs}
-        return ToolRun.from_response(self._client._open("POST", "/tools/batch", json=fields, safe=False))
+        headers = _http.idempotency_headers(idempotency_key)
+        return ToolRun.from_response(
+            self._client._open("POST", "/tools/batch", json=fields, headers=headers, safe=False)
+        )
 
 
 class AsyncTools:
@@ -888,7 +908,16 @@ class AsyncTools:
             await self._client._open("POST", _http.tool_path(tool_id), json=inputs, headers=headers, safe=False)
         )
 
-    async def batch(self, tool_id: str, inputs: list[dict[str, Any]]) -> ToolRun:
+    async def batch(
+        self,
+        tool_id: str,
+        inputs: list[dict[str, Any]],
+        *,
+        idempotency_key: str | None = None,
+    ) -> ToolRun:
         """Runs a tool on many inputs as one background job. See `Tools.batch`."""
         fields = {"tool": tool_id, "inputs": inputs}
-        return ToolRun.from_response(await self._client._open("POST", "/tools/batch", json=fields, safe=False))
+        headers = _http.idempotency_headers(idempotency_key)
+        return ToolRun.from_response(
+            await self._client._open("POST", "/tools/batch", json=fields, headers=headers, safe=False)
+        )

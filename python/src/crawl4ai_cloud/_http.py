@@ -163,3 +163,24 @@ def job_path(job_id: str, tail: str = "") -> str:
     if job_id in ("", ".", ".."):
         raise ValueError(f"Not a job id: {job_id!r}")
     return f"/scrape/jobs/{quote(job_id, safe='')}{tail}"
+
+
+_IDEMPOTENCY_KEY_MAX = 128
+_IDEMPOTENCY_FORBIDDEN = frozenset("/\\?#%")
+
+
+def idempotency_headers(idempotency_key: str | None) -> dict[str, str] | None:
+    """Returns `{"Idempotency-Key": idempotency_key}` or None when unset.
+    Raises ValueError when the key is empty, longer than 128 characters, or holds a space,
+    control/non-ASCII character, or any of `/ \\ ? # %`."""
+    if idempotency_key is None:
+        return None
+    if not isinstance(idempotency_key, str):
+        raise TypeError("The idempotency key must be a string.")
+    if not idempotency_key:
+        raise ValueError("The idempotency key cannot be empty.")
+    if len(idempotency_key) > _IDEMPOTENCY_KEY_MAX:
+        raise ValueError("The idempotency key must be at most 128 characters.")
+    if not re.fullmatch(r"[\x21-\x7e]+", idempotency_key) or any(c in _IDEMPOTENCY_FORBIDDEN for c in idempotency_key):
+        raise ValueError("The idempotency key has a character that is not allowed.")
+    return {"Idempotency-Key": idempotency_key}

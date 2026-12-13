@@ -166,16 +166,23 @@ export interface Tools {
    * Runs a tool on many inputs as one background job and returns at once (`POST /tools/batch`).
    * The job is in `data`: wait for it with `waitScrapeJob` on `data.job_id`, then read it with
    * `getScrapeJobResults`. A tool with no batch throws BadRequestError. Never sent twice after a
-   * 500 or a lost connection, so a job is never started twice.
+   * 500 or a lost connection, so a job is never started twice. Pass `idempotencyKey` (1 to 128
+   * printable ASCII characters, with no space and none of `/ \ ? # %`) to send `Idempotency-Key`:
+   * retrying a `scrape` batch with the same key returns the first job instead of starting a second
+   * one (other tools do not deduplicate yet).
    *
    * Example:
    *   const client = new Crawl4AI();
-   *   const run = await client.tools.batch("scrape", [{ url: "https://example.com" }, { url: "https://example.org" }]);
+   *   const run = await client.tools.batch(
+   *     "scrape",
+   *     [{ url: "https://example.com" }, { url: "https://example.org" }],
+   *     { idempotencyKey: "batch-1" },
+   *   );
    *   const { job_id: jobId } = run.data as { job_id: string };
    *   await client.waitScrapeJob(jobId);
    *   for await (const item of client.getScrapeJobResults(jobId)) console.log(item.url, item.ok);
    */
-  batch(toolId: string, inputs: Record<string, unknown>[]): Promise<ToolRun>;
+  batch(toolId: string, inputs: Record<string, unknown>[], options?: { idempotencyKey?: string }): Promise<ToolRun>;
 }
 
 /**
@@ -219,8 +226,12 @@ export class Crawl4AI {
           headers: options.fresh ? { "Crawl4AI-Fresh": "true" } : {},
           safe: false,
         }),
-      batch: async (toolId, inputs) =>
-        this.#json("POST", "/tools/batch", { json: { tool: toolId, inputs }, safe: false }),
+      batch: async (toolId, inputs, options = {}) =>
+        this.#json("POST", "/tools/batch", {
+          json: { tool: toolId, inputs },
+          headers: http.idempotencyHeaders(options.idempotencyKey),
+          safe: false,
+        }),
     };
   }
 

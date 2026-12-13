@@ -143,6 +143,26 @@ export function jobPath(jobId: string, tail = ""): string {
   return `/scrape/jobs/${encodeURIComponent(jobId)}${tail}`;
 }
 
+const IDEMPOTENCY_KEY_MAX = 128;
+
+/**
+ * Returns `{ "Idempotency-Key": idempotencyKey }` or `{}` when unset.
+ * Throws TypeError when the key is empty, longer than 128 characters, or holds a space,
+ * control/non-ASCII character, or any of `/ \ ? # %`.
+ */
+export function idempotencyHeaders(idempotencyKey?: string): Record<string, string> {
+  if (idempotencyKey === undefined) return {};
+  if (typeof idempotencyKey !== "string") throw new TypeError("The idempotency key must be a string.");
+  if (idempotencyKey === "") throw new TypeError("The idempotency key cannot be empty.");
+  if (idempotencyKey.length > IDEMPOTENCY_KEY_MAX) {
+    throw new TypeError("The idempotency key must be at most 128 characters.");
+  }
+  if (!/^[\x21-\x7e]+$/.test(idempotencyKey) || /[/\\?#%]/.test(idempotencyKey)) {
+    throw new TypeError("The idempotency key has a character that is not allowed.");
+  }
+  return { "Idempotency-Key": idempotencyKey };
+}
+
 /**
  * Reads the cost headers into numbers. A header the server did not send, or one that is not a
  * number, is undefined, and so replaces a body field of the same name.
